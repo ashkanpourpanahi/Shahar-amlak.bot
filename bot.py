@@ -2020,6 +2020,11 @@ def web_application(bot, secret):
         request_id = fields["requestId"]
         deal = data.get("deal", DEALS[0])
         encoded = data.get("photo", "")
+        latitude, longitude = data.get("latitude"), data.get("longitude")
+        if latitude is not None or longitude is not None:
+            if (type(latitude) not in (int, float) or type(longitude) not in (int, float)
+                    or not -90 <= latitude <= 90 or not -180 <= longitude <= 180):
+                raise web.HTTPBadRequest(text="Invalid property coordinates")
         if (deal not in DEALS or not isinstance(encoded, str) or len(encoded) > 2_000_000
                 or int(fields["size"]) > 100_000 or int(fields["price"]) > 999_999_999_999_999):
             raise web.HTTPBadRequest()
@@ -2046,12 +2051,12 @@ def web_application(bot, secret):
             cur = await db.execute(
                 """INSERT INTO properties
                 (owner_user_id, deal_type, property_type, area, size_m2, price_toman, details,
-                 phone, status, created_at, photo_file_id, web_request_id)
-                VALUES (0, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+                 phone, status, created_at, photo_file_id, web_request_id, latitude, longitude)
+                VALUES (0, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?)
                 ON CONFLICT(web_request_id) DO NOTHING""",
                 (deal, fields["kind"], area, int(fields["size"]), int(fields["price"]),
                  fields["details"].strip(), phone, datetime.now(TZ).isoformat(timespec="minutes"),
-                 photo_id, request_id),
+                 photo_id, request_id, latitude, longitude),
             )
             created = cur.rowcount > 0
             async with db.execute("SELECT id FROM properties WHERE web_request_id=?", (request_id,)) as cur:
@@ -2064,7 +2069,7 @@ def web_application(bot, secret):
                     int(OWNER_ID), f"🏠 آگهی سایت SLD شمارهٔ {listing_id} | منتظر بررسی\n"
                     f"{deal} | {fields['kind']} | {area}\n"
                     f"متراژ: {fields['size']} متر مربع | مبلغ: {int(fields['price']):,} تومان\n"
-                    f"{fields['details']}\nشماره تماس: {phone}",
+                    f"{fields['details']}\n{map_line(latitude, longitude)}شماره تماس: {phone}",
                     reply_markup=web_property_actions(listing_id), **reply,
                 )
             except TelegramAPIError:
