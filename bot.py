@@ -285,7 +285,7 @@ PUBLIC_NEIGHBORHOOD_AREAS = {
     for name in row
 } | {f"{SHIRAZ}، {district}" for district in SHIRAZ_DISTRICTS}
 DEALS = ("فروش", "رهن و اجاره", "پیش‌فروش")
-TYPES = ("آپارتمان", "زمین", "مغازه", "ویلا", "اداری", "سایر")
+TYPES = ("آپارتمان", "زمین", "مغازه", "ویلا", "خانه ویلایی", "فروش یکجای ساختمان", "اداری", "سایر")
 STATUS = {"draft": "در انتظار بررسی", "scheduled": "زمان‌بندی‌شده",
           "published": "تأییدشده", "reviewed": "پاسخ دفتر ارسال شد",
           "rejected": "ردشده", "closed": "بسته‌شده"}
@@ -1977,6 +1977,8 @@ def web_application(bot, secret):
                   "phone": 24, "requestId": 36}
         if not isinstance(data, dict):
             raise web.HTTPBadRequest()
+        if data.get("kind") == "فروش یکجای ساختمان":
+            limits["details"] = 1500
         fields = {key: data.get(key, "") for key in limits}
         if any(not isinstance(value, str) or len(value) > limits[key] for key, value in fields.items()):
             raise web.HTTPBadRequest()
