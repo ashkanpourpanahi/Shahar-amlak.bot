@@ -1967,6 +1967,108 @@ def web_application(bot, secret):
         return web.Response(body=image.getvalue(), content_type="image/jpeg",
                             headers={"X-Content-Type-Options": "nosniff"})
 
+
+    # This route is private to the SLD server (the existing bearer middleware
+    # applies). Never expose phone, Telegram user ID, or Telegram file ID.
+    edit_columns = ("id", "owner_user_id", "deal_type", "property_type", "area",
+                    "size_m2", "price_toman", "details", "photo_file_id", "status")
+
+    def listing_revision(row):
+        return hmac.digest(secret.encode(), json.dumps(
+            [row[k] for k in edit_columns], ensure_ascii=False,
+            separators=(",", ":")).encode(), "sha256").hex()
+
+    def editable_listing(row):
+        return {"id": row["id"], "deal": row["deal_type"], "kind": row["property_type"],
+                "area": row["area"], "size": row["size_m2"], "price": row["price_toman"],
+                "details": row["details"] or "", "hasPhoto": bool(row["photo_file_id"]),
+                "revision": listing_revision(row)}
+
+    async def editable_row(db, listing_id):
+        async with db.execute("SELECT " + ", ".join(edit_columns) +
+                              " FROM properties WHERE id=? AND status='published'",
+                              (listing_id,)) as cur:
+            return await cur.fetchone()
+
+    async def admin_listings(request):
+        raw_id, offset = request.query.get("id", ""), request.query.get("offset", "0")
+        if (not re.fullmatch(r"[0-9]{1,7}", offset)
+                or (raw_id and not re.fullmatch(r"[1-9][0-9]{0,14}", raw_id))):
+            raise web.HTTPBadRequest()
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT " + ", ".join(edit_columns) +
+                                  " FROM properties WHERE status='published' AND (?='' OR id=?)"
+                                  " ORDER BY id DESC LIMIT 51 OFFSET ?",
+                                  (raw_id, raw_id, int(offset))) as cur:
+                rows = await cur.fetchall()
+        return web.json_response({"listings": [editable_listing(row) for row in rows[:50]],
+                                  "more": len(rows) > 50},
+                                 headers={"Cache-Control": "no-store"})
+
+    async def admin_edit_listing(request):
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            raise web.HTTPBadRequest()
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest()
+        area, size, price, details, revision = (body.get(k) for k in
+            ("area", "size", "price", "details", "revision"))
+        if (not isinstance(area, str) or not area.strip() or len(area) > 160
+                or type(size) is not int or not 1 <= size <= 100000
+                or type(price) is not int or not 1 <= price <= 999999999999999
+                or not isinstance(details, str) or len(details.strip()) > 1500
+                or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+            raise web.HTTPBadRequest()
+        listing_id = int(request.match_info["id"])
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            current = await editable_row(db, listing_id)
+        if current is None:
+            raise web.HTTPNotFound()
+        if not hmac.compare_digest(listing_revision(current), revision):
+            raise web.HTTPConflict()
+        if (area != current["area"] and area not in PUBLIC_NEIGHBORHOOD_AREAS
+                and area not in REGIONS):
+            raise web.HTTPBadRequest()
+        if current["property_type"] != "فروش یکجای ساختمان" and len(details.strip()) > 500:
+            raise web.HTTPBadRequest()
+        photo_id = current["photo_file_id"]
+        if "photo" in body:
+            encoded = body["photo"]
+            if encoded is None:
+                photo_id = None
+            else:
+                if not isinstance(encoded, str) or len(encoded) > 2_000_000:
+                    raise web.HTTPBadRequest()
+                try:
+                    payload = base64.b64decode(encoded, validate=True)
+                except (ValueError, binascii.Error):
+                    raise web.HTTPBadRequest()
+                if len(payload) > MAX_PROPERTY_PHOTO or not payload.startswith(b"\xff\xd8\xff"):
+                    raise web.HTTPBadRequest()
+                try:
+                    uploaded = await bot.send_photo(int(OWNER_ID), BufferedInputFile(payload, "property.jpg"),
+                                                    caption="عکس جایگزین آگهی SLD")
+                    photo_id = uploaded.photo[-1].file_id
+                except TelegramAPIError:
+                    raise web.HTTPBadGateway()
+        # Recheck revision under the write lock; a concurrent edit must not be lost.
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            latest = await editable_row(db, listing_id)
+            if latest is None:
+                raise web.HTTPNotFound()
+            if not hmac.compare_digest(listing_revision(latest), revision):
+                raise web.HTTPConflict()
+            await db.execute("UPDATE properties SET area=?,size_m2=?,price_toman=?,details=?,photo_file_id=?"
+                             " WHERE id=? AND status='published'",
+                             (area, size, price, details.strip(), photo_id, listing_id))
+            await db.commit()
+        return web.json_response({"id": listing_id}, headers={"Cache-Control": "no-store"})
+
     async def submit(request):
         try:
             data = await request.json()
@@ -2174,6 +2276,8 @@ def web_application(bot, secret):
     app.router.add_get("/catalog", catalog)
     app.router.add_get(r"/photos/{id:[0-9]{1,15}}", photo)
     app.router.add_post("/requests", submit)
+    app.router.add_get("/admin/listings", admin_listings)
+    app.router.add_post(r"/admin/listings/{id:[1-9][0-9]{0,14}}", admin_edit_listing)
     return app
 
 
