@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 import arabic_reshaper
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -784,6 +784,9 @@ def public_lines(row):
     # Only structured fields are public. Legacy locations containing arbitrary
     # contact information are replaced with a general location label.
     area = row["area"].strip()
+    if str(row["id"]).startswith("SLD-M"):
+        return [f"کد ملک {row['id']}  |  {row['property_type']}  |  {row['deal_type']}", area,
+                f"{row['size_m2']} متر مربع  |  {format_price(row['price_toman'])}"]
     if area not in PUBLIC_NEIGHBORHOOD_AREAS and not re.fullmatch(
         r"[آ-غف-یۀءئؤأإ\u200c ]{1,70}(?: [۰-۹0-9]{1,2})?", area
     ):
@@ -792,6 +795,84 @@ def public_lines(row):
     deal = row["deal_type"] if row["deal_type"] in DEALS else "معامله"
     return [f"کد ملک {row['id']}  |  {kind}  |  {deal}", area,
             f"{row['size_m2'] or 'نامشخص'} متر مربع  |  {format_price(row['price_toman'])}"]
+
+
+# Advisor records remain owned by the website. Do not copy them into the
+# Telegram properties table: SLD-M IDs have their own namespace and lifecycle.
+ADVISOR_FEED = "https://sldamlak.ir/api/advisors/properties"
+ADVISOR_SITE = "https://sldamlak.ir/property?id="
+
+
+def public_advisor_rows(payload, filters=None):
+    if not isinstance(payload, dict) or not isinstance(payload.get("listings"), list):
+        raise ValueError("invalid advisor catalog")
+    filters = filters or {}
+    rows = {}
+    def normalized(value):
+        return " ".join(str(value).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹ي ك", "0123456789ی ک")).replace("،", " ").replace("\u200c", " ").split())
+    for item in payload["listings"]:
+        if not isinstance(item, dict):
+            continue
+        code = item.get("id")
+        if not isinstance(code, str) or not re.fullmatch(r"SLD-M[1-9][0-9]{0,14}", code):
+            continue
+        kind, deal = item.get("kind"), item.get("deal")
+        size, price = item.get("size"), item.get("price")
+        area = item.get("area")
+        if kind not in TYPES or deal not in DEALS or type(size) is not int or not 1 <= size <= 100000 or type(price) is not int or not 1 <= price <= 10**15:
+            continue
+        if not isinstance(area, str) or not 0 < len(area) <= 120 or not re.fullmatch(r"[آ-غف-یۀءئؤأإ۰-۹0-9،\u200c ]+", area) or re.search(r"[۰-۹0-9]{4,}", area):
+            area = "محدوده با هماهنگی دفتر"
+        fields = {"deal_type": deal, "property_type": kind, "area": area}
+        if any(filters.get(k) and not all(term in normalized(v) for term in normalized(filters[k]).split()) for k,v in fields.items()):
+            continue
+        maximum, minimum = filters.get("max_price_toman"), filters.get("min_size_m2")
+        if type(maximum) is int and maximum > 0 and price > maximum:
+            continue
+        if type(minimum) is int and minimum > 0 and size < minimum:
+            continue
+        words = filters.get("keywords")
+        if isinstance(words,list) and not any(filters.get(k) for k in ("area","property_type","deal_type","max_price_toman","min_size_m2")):
+            words = [normalized(w) for w in words if len(str(w).strip()) >= 2][:6]
+            if words and not any(w in normalized(" ".join(fields.values())) for w in words):
+                continue
+        rows[code] = {"id":code, **fields, "size_m2":size, "price_toman":price, "photo_file_id":None}
+    return sorted(rows.values(),key=lambda row:int(row["id"][5:]),reverse=True)
+
+
+async def advisor_inventory(filters=None):
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=10)) as session:
+            async with session.get(ADVISOR_FEED) as response:
+                response.raise_for_status()
+                payload = await response.json()
+        return public_advisor_rows(payload, filters)
+    except (Exception,) as exc:
+        logging.warning("SLD advisor catalog unavailable: %s", type(exc).__name__)
+        return None
+
+
+def advisor_button(row):
+    return InlineKeyboardButton(text="مشاهده ملک "+row["id"]+" و ارتباط با مشاور",
+                                url=ADVISOR_SITE+row["id"])
+
+
+async def advisor_catalog_page(message, before=None):
+    rows = await advisor_inventory()
+    if rows is None:
+        await message.answer("فهرست مشاوران سایت موقتاً در دسترس نیست.")
+        return
+    if before is not None:
+        rows = [r for r in rows if int(r["id"][5:]) < before]
+    if not rows:
+        if before is not None:
+            await message.answer("آگهی دیگری از مشاوران موجود نیست.")
+        return
+    buttons = [[advisor_button(r)] for r in rows[:5]]
+    if len(rows) > 5:
+        buttons.append([InlineKeyboardButton(text="ملک‌های بعدی مشاوران",callback_data="advisorcatalog:"+rows[4]["id"][5:])])
+    await message.answer("آگهی‌های مشاوران سایت SLD\n\n"+"\n\n".join("\n".join(public_lines(r)) for r in rows[:5]),
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 async def inventory(filters, before=None, limit=None):
@@ -852,6 +933,13 @@ async def catalog_page(message, before=None):
 async def open_catalog(message: Message, state: FSMContext):
     await state.clear()
     await catalog_page(message)
+    await advisor_catalog_page(message)
+
+
+@dp.callback_query(F.data.regexp(r"^advisorcatalog:[1-9][0-9]{0,14}$"), F.message.chat.type == "private")
+async def next_advisor_catalog(query: CallbackQuery):
+    await query.answer()
+    await advisor_catalog_page(query.message, int(query.data.split(":")[1]))
 
 
 @dp.callback_query(F.data.regexp(r"^catalog:[0-9]{1,19}$"), F.message.chat.type == "private")
@@ -1484,13 +1572,18 @@ async def show_results(message: Message, filters: dict):
         db.row_factory = aiosqlite.Row
         cur = await db.execute(sql, params)
         rows = await cur.fetchall()
-    if not rows:
-        await message.answer("ملکی با این مشخصات پیدا نشد. می‌توانید درخواست مشاور ثبت کنید.", reply_markup=main_menu(message.from_user.id))
+    advisors = await advisor_inventory(filters)
+    if advisors is None:
+        await message.answer("فهرست مشاوران سایت موقتاً در دسترس نیست.")
+    if not rows and not advisors:
+        await message.answer("ملکی با این مشخصات در منابع در دسترس پیدا نشد. می‌توانید درخواست مشاور ثبت کنید.", reply_markup=main_menu(message.from_user.id))
         return
-    await message.answer("جدیدترین ملک‌های مطابق جست‌وجو", reply_markup=main_menu(message.from_user.id))
+    await message.answer("ملک‌های مطابق جست‌وجو", reply_markup=main_menu(message.from_user.id))
     for row in rows:
         button = InlineKeyboardButton(text="درخواست بازدید", callback_data=f"visit:{row['id']}")
         await answer_property_card(message, row, InlineKeyboardMarkup(inline_keyboard=[[button]]))
+    for row in (advisors or [])[:8]:
+        await answer_property_card(message, row, InlineKeyboardMarkup(inline_keyboard=[[advisor_button(row)]]))
 
 
 @dp.message(Command("lead"))
@@ -1715,7 +1808,11 @@ async def find_budget(message: Message, state: FSMContext):
         filters["max_price_toman"] = budget
     await state.clear()
     if filters.get("wants_pdf"):
-        rows = await inventory(filters)
+        rows = list(await inventory(filters))
+        advisors = await advisor_inventory(filters)
+        if advisors is None:
+            await message.answer("فهرست مشاوران سایت موقتاً در دسترس نیست؛ فایل فقط شامل نتایج در دسترس است.")
+        rows.extend(advisors or [])
         if not rows:
             await message.answer("ملک مطابق این مشخصات موجود نیست. می‌توانید درخواست مشاور ثبت کنید.", reply_markup=main_menu(message.from_user.id))
             return
