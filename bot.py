@@ -13,6 +13,7 @@ from pathlib import Path
 from textwrap import wrap
 from zoneinfo import ZoneInfo
 
+import sadra_radar
 import aiosqlite
 import arabic_reshaper
 from aiohttp import web
@@ -392,8 +393,14 @@ async def ask_registration_size(message, state, area, *, latitude=None, longitud
 
 
 
+radar = sadra_radar.Radar(DB_PATH, OWNER_ID, os.getenv("SADRA_FEED_DIR"))
+radar.register(dp)
+
+
 def main_menu(user_id):
     rows = [(LEAD, ADD), (FIND, CATALOG), (BUYER_PDF,), (CONSULT, AGENCY), (MINE,)]
+    if radar.allowed(user_id):
+        rows.append((sadra_radar.LABEL,))
     if is_admin(user_id):
         rows.extend([(REVIEW, INBOX), (OFFICE_VISIT, DAILY_REPORT)])
     return keyboard(*rows)
@@ -2290,6 +2297,7 @@ async def main():
     if web_secret and (DB_PATH != "/data/amlak.db" or not Path(DB_PATH).is_file()):
         raise RuntimeError("SLD website requires the existing /data/amlak.db database.")
     await init_db()
+    await radar.init()
     bot = Bot(BOT_TOKEN)
     await bot.set_my_commands([
         BotCommand(command="start", description="منوی اصلی"),
@@ -2299,6 +2307,9 @@ async def main():
     scheduler.add_job(publish_due_jobs, "interval", seconds=30, args=[bot], id="publish_due")
     scheduler.add_job(send_listing_group_posts, "interval", seconds=15, args=[bot],
                       id="sld_group_posts", max_instances=1)
+    if radar.directory:
+        scheduler.add_job(radar.notify, "interval", seconds=45, args=[bot], id="sadra_radar",
+                          max_instances=1, coalesce=True)
     scheduler.start()
     logging.info("Shahr Amlak bot is running. Commit: %s", os.getenv("RAILWAY_GIT_COMMIT_SHA", "local"))
     runner = None

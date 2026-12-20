@@ -1,7 +1,7 @@
 name: Admin customer listing preflight
 on:
   pull_request:
-    paths: ['bot.py', 'test_admin_listings.py', '.github/workflows/admin-listing-preflight.yml']
+    paths: ['bot.py', 'sadra_radar.py', 'test_sadra_radar.py', 'test_admin_listings.py', '.github/workflows/admin-listing-preflight.yml']
 permissions:
   contents: read
 jobs:
@@ -14,4 +14,4 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python -m py_compile bot.py
-      - run: python -m unittest -v test_admin_listings
+      - run: python -m unittest -v test_admin_listings test_sadra_radar

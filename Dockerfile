@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-co
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py .
+COPY bot.py sadra_radar.py ./
 ENV DB_PATH=/data/amlak.db
 RUN mkdir -p /data
 CMD ["python", "bot.py"]
