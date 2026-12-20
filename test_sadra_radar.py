@@ -145,3 +145,13 @@ class RadarCases(unittest.IsolatedAsyncioTestCase):
         await self.r.notify(self.client)
         await self.r.notify(self.client)
         self.client.send_message.assert_awaited_once()
+
+    def test_partial_sources_distinguished(self):
+        for mode, text in (("site", "رادار سایت"), ("search", "جزئیات"), ("retrying","تلاش")):
+            state = "ok" if mode != "retrying" else "error"
+            (self.folder/"sheypoor.json").write_text(json.dumps(dict(source="sheypoor",
+                checked=self.now, mode=mode, status=state, rows=[self.base], reason="private")))
+            cards, messages = read_feed(self.folder, self.now)
+            self.assertEqual(len(cards), int(mode != "retrying"))
+            self.assertIn(text, " ".join(messages))
+            self.assertNotIn("private", " ".join(messages))

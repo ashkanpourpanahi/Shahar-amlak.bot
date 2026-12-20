@@ -89,10 +89,17 @@ def read_feed(directory, now):
             if report.get("status") == "disabled":
                 status.append(name + " هنوز متصل نیست.")
                 continue
+            if report.get("mode") == "retrying" and report.get("status") == "error":
+                status.append("اتصال به " + name + " برقرار نیست. ربات خودکار دوباره تلاش می‌کند.")
+                continue
             stamp = report.get("checked")
             if (report.get("status") != "ok" or type(stamp) is not int or
                     not now - 600 <= stamp <= now or not isinstance(report.get("rows"), list)):
                 raise ValueError
+            if report.get("mode") == "site":
+                status.append(name + " فعلاً فقط فرصت‌های مقایسهٔ قیمت از رادار سایت را نشان می‌دهد.")
+            elif report.get("mode") == "search":
+                status.append("دریافت جزئیات بعضی از آگهی‌های " + name + " کامل نشده است.")
             for raw_row in report["rows"][:2000]:
                 item = listing(source, raw_row, now)
                 if item and item["stamp"] > rows.get(item["key"], {}).get("stamp", 0):
