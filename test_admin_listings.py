@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 import bot
+import aiosqlite
 
 class AdminListingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -18,6 +19,11 @@ class AdminListingTests(unittest.IsolatedAsyncioTestCase):
             INSERT INTO properties VALUES(7,42,'فروش','زمین','صدرا فاز ۱',100,1000,'old','photo-id','published','private-phone');
             INSERT INTO properties VALUES(8,42,'فروش','زمین','صدرا فاز ۱',100,1000,'draft',NULL,'draft','private-phone');
             """)
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE leads(id INTEGER PRIMARY KEY)")
+        async with aiosqlite.connect(self.path) as db:
+            await bot.ensure_geography_columns(db)
+            await db.commit()
         self.patcher = patch.object(bot, "DB_PATH", self.path)
         self.patcher.start()
         self.client = TestClient(TestServer(bot.web_application(None, "test-secret")))
@@ -57,3 +63,4 @@ class AdminListingTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

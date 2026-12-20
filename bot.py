@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import unicodedata
+from collections import Counter
 from datetime import datetime, timedelta
 from html import escape
 from io import BytesIO
@@ -15,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 import arabic_reshaper
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -291,6 +293,273 @@ STATUS = {"draft": "در انتظار بررسی", "scheduled": "زمان‌بن
           "rejected": "ردشده", "closed": "بسته‌شده"}
 
 
+
+GEOGRAPHY_URL = "https://sldamlak.ir/api/geography"
+GEOGRAPHY_FIELDS = ("provinceId", "cityId", "districtId")
+GEOGRAPHY_COLUMNS = ("province_id", "city_id", "district_id")
+GEO_SEARCH = "🇮🇷 انتخاب استان و شهر"
+GEO_CANCEL = "↩️ بازگشت به محدوده‌ها"
+GEO_NEXT = "شهرهای بعدی ▶️"
+GEO_PREV = "◀️ شهرهای قبلی"
+GEO_NONE = "بدون منطقه یا محله"
+GEO_LIMIT = 1_500_000
+
+
+def geography_key(value):
+    return "".join(unicodedata.normalize("NFKC", value).translate(str.maketrans(
+        "يك۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "یک01234567890123456789")).split()).replace("\u200c", "")
+
+
+def geography_index(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid geography")
+    result = {}
+    counts = {"provinces": 31, "cities": 3500, "districts": 15000}
+    for plural, limit in counts.items():
+        rows = payload.get(plural, [])
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise ValueError("Invalid geography rows")
+        table = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid geography row")
+            ident, name = row.get("id"), row.get("name")
+            if (not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", ident)
+                    or ident in table or not isinstance(name, str)
+                    or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 or c in "،,<>&" for c in name)
+                    or any(unicodedata.category(c) in {"Cf", "Cs"} and c != "\u200c" for c in name)):
+                raise ValueError("Invalid geography record")
+            if plural == "cities" and row.get("provinceId") not in result["provinces"]:
+                raise ValueError("City parent mismatch")
+            if plural == "districts" and row.get("cityId") not in result["cities"]:
+                raise ValueError("Location parent mismatch")
+            county_name = row.get("countyName")
+            if county_name is not None and (not isinstance(county_name, str) or not re.fullmatch(r"[آ-غف-یۀءئؤأإ‌ \-]{1,80}", county_name)):
+                raise ValueError("Invalid county label")
+            table[ident] = row
+        result[plural] = table
+    if not result["provinces"] or not result["cities"]:
+        raise ValueError("Incomplete geography")
+    return result
+
+
+class SiteGeography:
+    def __init__(self):
+        self.data = None
+        self.expires = 0
+        self.retry_after = 0
+        self.lock = asyncio.Lock()
+
+    async def get(self):
+        async with self.lock:
+            now = asyncio.get_running_loop().time()
+            if now < self.expires:
+                return self.data
+            if now < self.retry_after:
+                raise RuntimeError("Geography unavailable")
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=4)) as client:
+                    async with client.get(GEOGRAPHY_URL, allow_redirects=False) as response:
+                        if response.status != 200:
+                            raise ValueError("Geography unavailable")
+                        buf = bytearray()
+                        async for chunk in response.content.iter_chunked(16384):
+                            buf.extend(chunk)
+                            if len(buf) > GEO_LIMIT:
+                                raise ValueError("Geography response too large")
+                self.data = geography_index(json.loads(buf))
+            except (ClientError, TimeoutError, ValueError, UnicodeError, TypeError) as exc:
+                self.retry_after = now + 30
+                raise RuntimeError("Geography unavailable") from exc
+            self.expires = now + 300
+            return self.data
+
+
+SITE_GEOGRAPHY = SiteGeography()
+
+
+def structured_geography(fields, index):
+    values = (fields.get("provinceId"), fields.get("cityId"), fields.get("districtId") if fields.get("districtId") is not None else "")
+    if not all(isinstance(value, str) and len(value) <= 48 for value in values):
+        raise ValueError("Invalid geography identifiers")
+    province_id, city_id, district_id = values
+    province, city = index["provinces"].get(province_id), index["cities"].get(city_id)
+    if not province or not city or city["provinceId"] != province_id:
+        raise ValueError("Invalid province/city")
+    district = index["districts"].get(district_id) if district_id else None
+    if district_id and (not district or district["cityId"] != city_id):
+        raise ValueError("Invalid district")
+    # Keep curated Sadra phases, distinct from official city and municipal districts.
+    city_label = city["name"]
+    legacy_city = fields.get("city")
+    if city_id == "2015" and legacy_city in (PHASE_ONE, PHASE_TWO):
+        city_label = legacy_city
+    labels = [city_label, district["name"] if district else "", ""]
+    if not district_id and city_label in (SHIRAZ, PHASE_ONE, PHASE_TWO):
+        d, n = fields.get("district", ""), fields.get("neighborhood", "")
+        if d or n:
+            if not valid_legacy_qualification(city_label, d, n):
+                raise ValueError("Invalid local qualification")
+            labels[1:] = d, n
+    return tuple(value or None for value in values), "، ".join(filter(None, labels))
+
+
+def valid_legacy_qualification(city, district, neighborhood):
+    if city == SHIRAZ:
+        if district and district not in SHIRAZ_DISTRICTS:
+            return False
+        groups = SHIRAZ_DISTRICT_ROWS.get(district) if district else SHIRAZ_ROWS
+        return not neighborhood or any(neighborhood in row for row in groups or ())
+    return not district and (not neighborhood or
+        any(neighborhood in row for row in NEIGHBORHOOD_ROWS.get(city, ())))
+
+
+def row_geography(row):
+    # Return stable IDs only, never the private Telegram account/file identifier.
+    return dict(zip(GEOGRAPHY_FIELDS, (row[column] for column in GEOGRAPHY_COLUMNS)))
+
+def geo_picker_filter(records, needle=""):
+    key = geography_key(needle)
+    return sorted((record for record in records if key in geography_key(record["name"])),
+                  key=lambda p: (geography_key(p["name"]), p["id"]))
+
+
+def geo_rows(labels):
+    return tuple(tuple(labels[i:i + 2]) for i in range(0, len(labels), 2))
+
+
+async def geo_picker_show(message, state, candidates, page=0, query=""):
+    size = 10
+    last_page = max(0, (len(candidates) - 1) // size)
+    page = max(0, min(page, last_page))
+    names = Counter(geography_key(row["name"]) for row in candidates)
+    labels = [row["name"] if names[geography_key(row["name"])] == 1
+              else f"{row['name']} ({row.get('countyName') or row['id']})" for row in candidates]
+    repeats = Counter(labels)
+    options = {(label if repeats[label] == 1 else f"{label} [{row['id']}]"): row["id"]
+               for label, row in zip(labels[page * size:(page + 1) * size],
+                                     candidates[page * size:(page + 1) * size])}
+    await state.update_data(geo_query=query, geo_page=page, geo_options=options)
+    buttons = geo_rows(list(options))
+    nav = tuple(label for ok, label in ((page > 0, GEO_PREV), (page < last_page, GEO_NEXT)) if ok)
+    if nav:
+        buttons += (nav,)
+    await message.answer(
+        "نام شهر را جست‌وجو کنید یا یک شهر را انتخاب کنید." if options else "شهری پیدا نشد؛ نام دیگری را بنویسید.",
+        reply_markup=keyboard(*buttons, (GEO_CANCEL, MENU)),
+    )
+
+
+async def geo_picker_finish(message, state, index, **fields):
+    ids, area = structured_geography(fields, index)
+    await state.update_data(geo_stage=None, geo_ids=list(ids), geo_options={})
+    return area
+
+
+async def geo_picker(message, state, text, data):
+    if text == GEO_CANCEL:
+        await state.update_data(geo_stage=None, geo_ids=None, geo_options={},
+                                selected_region=None, selected_district=None, neighborhood_page=0)
+        await ask_region(message)
+        return None
+    try:
+        index = await SITE_GEOGRAPHY.get()
+    except RuntimeError:
+        await state.update_data(geo_stage=None, geo_options={})
+        await message.answer("فهرست شهرها فعلاً در دسترس نیست؛ بعداً دوباره انتخاب استان و شهر را بزنید.",
+                             reply_markup=keyboard((GEO_SEARCH, MENU), (SHIRAZ, PICK_MAP), REGIONS[1:]))
+        return None
+    stage = data.get("geo_stage")
+    provinces = index["provinces"]
+    if text == GEO_SEARCH:
+        await state.update_data(geo_stage="province", geo_ids=None, geo_selection={},
+                                selected_region=None, selected_district=None, neighborhood_page=0)
+        await message.answer("استان ملک را انتخاب کنید یا نام آن را بنویسید.",
+                             reply_markup=keyboard(*geo_rows([x["name"] for x in geo_picker_filter(provinces.values())]), (GEO_CANCEL, MENU)))
+        return None
+    if stage == "province":
+        candidates = geo_picker_filter(provinces.values(), text[:80])
+        province = next((p for p in candidates if geography_key(p["name"]) == geography_key(text)), None)
+        if not province and len(candidates) == 1:
+            province = candidates[0]
+        if province:
+            await state.update_data(geo_stage="city", geo_selection={"provinceId": province["id"]})
+            await geo_picker_show(message, state, geo_picker_filter(
+                p for p in index["cities"].values() if p["provinceId"] == province["id"]))
+        else:
+            await message.answer("نام استان را کامل‌تر بنویسید یا انتخاب کنید.",
+                                 reply_markup=keyboard(*geo_rows([p["name"] for p in candidates]), (GEO_CANCEL, MENU)))
+        return None
+    fields = dict(data.get("geo_selection") or {})
+    if stage == "city":
+        all_cities = [p for p in index["cities"].values() if p["provinceId"] == fields["provinceId"]]
+        options = data.get("geo_options") or {}
+        chosen = next((p for p in all_cities if p["id"] == options.get(text)), None)
+        if not chosen and text not in (GEO_NEXT, GEO_PREV):
+            exact = [p for p in all_cities if geography_key(p["name"]) == geography_key(text)]
+            if len(exact) == 1:
+                chosen = exact[0]
+        if not chosen:
+            query = data.get("geo_query", "") if text in (GEO_NEXT, GEO_PREV) else text[:80]
+            page = data.get("geo_page", 0) + (1 if text == GEO_NEXT else -1) if text in (GEO_NEXT, GEO_PREV) else 0
+            await geo_picker_show(message, state, geo_picker_filter(all_cities, query), page, query)
+            return None
+        fields["cityId"] = chosen["id"]
+        if chosen["id"] == "2015":
+            await state.update_data(geo_stage="sadra", geo_selection=fields)
+            await message.answer("فاز صدرا را انتخاب کنید یا بدون انتخاب فاز ادامه دهید.",
+                                 reply_markup=keyboard((PHASE_ONE, PHASE_TWO), (GEO_NONE, GEO_CANCEL), (MENU,)))
+            return None
+        districts = [p for p in index["districts"].values() if p["cityId"] == chosen["id"]]
+        if not districts:
+            return await geo_picker_finish(message, state, index, **fields)
+        await state.update_data(geo_selection=fields, geo_stage="district")
+        await geo_picker_local(message, state, index, fields, "")
+        return None
+    if stage == "sadra":
+        if text in (PHASE_ONE, PHASE_TWO, GEO_NONE):
+            if text != GEO_NONE:
+                fields["city"] = text
+                await state.update_data(geo_stage="sadra-neighborhood", geo_selection=fields)
+                await message.answer("محلهٔ صدرا را انتخاب کنید یا بدون محله ادامه دهید.",
+                                     reply_markup=keyboard(*NEIGHBORHOOD_ROWS[text], (GEO_NONE, GEO_CANCEL), (MENU,)))
+                return None
+            return await geo_picker_finish(message, state, index, **fields)
+        await message.answer("یکی از فازها یا گزینهٔ بدون منطقه را بزنید.")
+        return None
+    if stage == "sadra-neighborhood":
+        if text != GEO_NONE:
+            if not valid_legacy_qualification(fields["city"], "", text):
+                await message.answer("یکی از محله‌های همین فاز یا گزینهٔ بدون محله را بزنید.")
+                return None
+            fields["neighborhood"] = text
+        return await geo_picker_finish(message, state, index, **fields)
+    if stage == "district":
+        if text == GEO_NONE:
+            return await geo_picker_finish(message, state, index, **fields)
+        record = index["districts"].get((data.get("geo_options") or {}).get(text))
+        if not record:
+            await geo_picker_local(message, state, index, fields, text[:80])
+            return None
+        fields["districtId"] = record["id"]
+        return await geo_picker_finish(message, state, index, **fields)
+    return None
+
+
+async def geo_picker_local(message, state, index, fields, query):
+    records = [row for row in index["districts"].values() if row["cityId"] == fields["cityId"]]
+    matches = geo_picker_filter(records, query)
+    names = Counter(geography_key(row["name"]) for row in matches)
+    options = {
+        row["name"] if names[geography_key(row["name"])] == 1
+        else f"{row['name']} [{row['id']}]": row["id"]
+        for row in matches[:24]
+    }
+    await state.update_data(geo_options=options)
+    await message.answer("نام منطقه را جست‌وجو یا انتخاب کنید؛ انتخاب این بخش اختیاری است.",
+                         reply_markup=keyboard(*geo_rows(list(options)), (GEO_NONE, GEO_CANCEL), (MENU,)))
+
+
 def keyboard(*rows):
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
@@ -301,7 +570,7 @@ def keyboard(*rows):
 async def ask_region(message):
     await message.answer(
         with_voice_option("محدودهٔ ملک را انتخاب کنید یا شهر و محله را بنویسید."),
-        reply_markup=keyboard((REGIONS[0], PICK_MAP), REGIONS[1:], (MENU,)),
+        reply_markup=keyboard((GEO_SEARCH,), (REGIONS[0], PICK_MAP), REGIONS[1:], (MENU,)),
     )
 
 
@@ -317,6 +586,8 @@ async def registration_area(message, state):
     region = data.get("selected_region")
     district = data.get("selected_district")
     page = data.get("neighborhood_page", 0)
+    if text == GEO_SEARCH or data.get("geo_stage"):
+        return await geo_picker(message, state, text, data)
     navigation = (PREVIOUS_NEIGHBORHOODS, NEXT_NEIGHBORHOODS)
 
     if text == SHIRAZ or (region == SHIRAZ and text == BACK_TO_DISTRICTS):
@@ -538,7 +809,19 @@ async def init_db():
         if "web_request_id" not in columns:
             await db.execute("ALTER TABLE properties ADD COLUMN web_request_id TEXT")
         await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS properties_web_request_id ON properties(web_request_id)")
+        await ensure_geography_columns(db)
         await db.commit()
+
+
+async def ensure_geography_columns(db):
+    for table in ("properties", "leads"):
+        async with db.execute(f"PRAGMA table_info({table})") as cur:
+            columns = {row[1] for row in await cur.fetchall()}
+        for name in GEOGRAPHY_COLUMNS:
+            if name not in columns:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+    await db.execute("CREATE INDEX IF NOT EXISTS properties_geo_city ON properties(city_id,status,id)")
+    await db.execute("CREATE INDEX IF NOT EXISTS leads_geo_city ON leads(city_id,id)")
 
 
 def toman_number(text: str):
@@ -787,7 +1070,7 @@ def public_lines(row):
     if str(row["id"]).startswith("SLD-M"):
         return [f"کد ملک {row['id']}  |  {row['property_type']}  |  {row['deal_type']}", area,
                 f"{row['size_m2']} متر مربع  |  {format_price(row['price_toman'])}"]
-    if area not in PUBLIC_NEIGHBORHOOD_AREAS and not re.fullmatch(
+    if not ("city_id" in row.keys() and row["city_id"]) and area not in PUBLIC_NEIGHBORHOOD_AREAS and not re.fullmatch(
         r"[آ-غف-یۀءئؤأإ\u200c ]{1,70}(?: [۰-۹0-9]{1,2})?", area
     ):
         area = "محدوده با هماهنگی دفتر"
@@ -801,6 +1084,17 @@ def public_lines(row):
 # Telegram properties table: SLD-M IDs have their own namespace and lifecycle.
 ADVISOR_FEED = "https://sldamlak.ir/api/advisors/properties"
 ADVISOR_SITE = "https://sldamlak.ir/property?id="
+
+
+def advisor_matches_geography(item, area, ids):
+    if item.get("cityId"):
+        return all(not expected or item.get(key) == expected
+                   for key, expected in zip(GEOGRAPHY_FIELDS, ids))
+    # Legacy advisor rows can only be inferred for their known Fars locations.
+    if len(ids) != 3 or ids[0] != "07" or ids[2]:
+        return False
+    legacy = {"1309": (SHIRAZ,), "2015": (PHASE_ONE, PHASE_TWO, "صدرا")}.get(ids[1], ())
+    return area.split("،", 1)[0].strip() in legacy
 
 
 def public_advisor_rows(payload, filters=None):
@@ -824,7 +1118,11 @@ def public_advisor_rows(payload, filters=None):
         if not isinstance(area, str) or not 0 < len(area) <= 120 or not re.fullmatch(r"[آ-غف-یۀءئؤأإ۰-۹0-9،\u200c ]+", area) or re.search(r"[۰-۹0-9]{4,}", area):
             area = "محدوده با هماهنگی دفتر"
         fields = {"deal_type": deal, "property_type": kind, "area": area}
-        if any(filters.get(k) and not all(term in normalized(v) for term in normalized(filters[k]).split()) for k,v in fields.items()):
+        ids = filters.get("geo_ids")
+        if ids and not advisor_matches_geography(item, area, ids):
+            continue
+        if any(filters.get(k) and not (k == "area" and structured_filter_only(filters))
+               and not all(term in normalized(v) for term in normalized(filters[k]).split()) for k,v in fields.items()):
             continue
         maximum, minimum = filters.get("max_price_toman"), filters.get("min_size_m2")
         if type(maximum) is int and maximum > 0 and price > maximum:
@@ -874,12 +1172,42 @@ async def advisor_catalog_page(message, before=None):
     await message.answer("آگهی‌های مشاوران سایت SLD\n\n"+"\n\n".join("\n".join(public_lines(r)) for r in rows[:5]),
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
+def structured_filter_only(filters):
+    ids = filters.get("geo_ids")
+    area = str(filters.get("area") or "")
+    return bool(ids and not area.startswith((PHASE_ONE, PHASE_TWO)))
+
+
+def add_geography_filters(sql, params, filters):
+    ids = filters.get("geo_ids")
+    if not ids:
+        return sql, params
+    for name, value in zip(GEOGRAPHY_COLUMNS, ids):
+        if not value:
+            continue
+        legacy = {"1309": (SHIRAZ,), "2015": (PHASE_ONE, PHASE_TWO)}.get(value, ())
+        if name == "province_id" and value == "07" and ids[1] in ("1309", "2015"):
+            sql += " AND (province_id=? OR province_id IS NULL)"
+            params.append(value)
+        elif name == "city_id" and legacy and not any(ids[2:]):
+            markers = ",".join("?" for _ in legacy)
+            sql += f" AND (city_id=? OR (city_id IS NULL AND trim(substr(area,1,instr(area||'،','،')-1)) IN ({markers})))"
+            params.extend((value,*legacy))
+        else:
+            sql += f" AND {name}=?"
+            params.append(value)
+    return sql, params
+
 
 async def inventory(filters, before=None, limit=None):
-    sql = """SELECT id, deal_type, property_type, area, size_m2, price_toman, photo_file_id
+    sql = """SELECT id, deal_type, property_type, area, size_m2, price_toman, photo_file_id,
+                    province_id,city_id,district_id
              FROM properties WHERE status='published'"""
     args = []
+    sql, args = add_geography_filters(sql, args, filters)
     for key in ("deal_type", "property_type", "area"):
+        if key == "area" and structured_filter_only(filters):
+            continue
         if filters.get(key):
             sql += f" AND instr({key}, ?) > 0"
             args.append(filters[key])
@@ -1045,6 +1373,7 @@ async def registration_location(message: Message, state: FSMContext):
     ):
         await message.answer("یک پین ثابت از روی نقشه بفرستید.")
         return
+    await state.update_data(geo_stage=None, geo_ids=None, geo_options={})
     await ask_registration_size(
         message, state, MAP_AREA,
         latitude=location.latitude, longitude=location.longitude,
@@ -1445,14 +1774,15 @@ async def add_property_photo(message: Message, state: FSMContext):
         cur = await db.execute(
             """INSERT INTO properties
             (owner_user_id, deal_type, property_type, area, size_m2, price_toman,
-             details, phone, status, created_at, latitude, longitude, photo_file_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)""",
+             details, phone, status, created_at, latitude, longitude, photo_file_id,
+             province_id,city_id,district_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)""",
             (
                 message.from_user.id, data["deal_type"], data["property_type"],
                 data["area"], data["size_m2"] or None, data["price_toman"] or None,
                 (("دفتر همکار | " if data.get("agency") else "") + data["details"]), phone,
                 datetime.now(TZ).isoformat(timespec="minutes"),
-                data.get("latitude"), data.get("longitude"), photo_id,
+                data.get("latitude"), data.get("longitude"), photo_id, *(data.get("geo_ids") or (None,) * len(GEOGRAPHY_FIELDS)),
             )
         )
         property_id = cur.lastrowid
@@ -1540,8 +1870,10 @@ async def search(message: Message, state: FSMContext):
 
 async def show_results(message: Message, filters: dict):
     sql = "SELECT * FROM properties WHERE status='published'"
-    params = []
+    sql, params = add_geography_filters(sql, [], filters)
     for key, column in [("area", "area"), ("property_type", "property_type"), ("deal_type", "deal_type")]:
+        if key == "area" and structured_filter_only(filters):
+            continue
         value = str(filters.get(key) or "").strip()
         if value:
             terms = re.findall(r"[^\s،,]+", value) if key == "area" else [value]
@@ -1616,10 +1948,10 @@ async def buyer_phone(message: Message, state: FSMContext):
     request_text = data["request_text"]
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
-            "INSERT INTO leads (user_id, username, request_text, phone, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO leads (user_id, username, request_text, phone, created_at,province_id,city_id,district_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 message.from_user.id, message.from_user.username, request_text, phone,
-                datetime.now(TZ).isoformat(timespec="minutes")
+                datetime.now(TZ).isoformat(timespec="minutes"), *(data.get("geo_ids") or (None,) * len(GEOGRAPHY_FIELDS))
             )
         )
         lead_id = cursor.lastrowid
@@ -1638,6 +1970,7 @@ async def buyer_phone(message: Message, state: FSMContext):
             "deal_type": BUYER_DEAL_TO_LISTING[data["deal"]],
             "property_type": data["property_type"],
             "area": data["area"],
+            "geo_ids": data.get("geo_ids"),
             "min_size_m2": data["size"],
             "max_price_toman": data["budget"],
         })
@@ -1776,16 +2109,25 @@ async def find_kind(message: Message, state: FSMContext):
         return
     await state.update_data(property_type=None if message.text == ANY else message.text)
     await state.set_state(SearchProperty.area)
-    await message.answer("نام شهر یا محله را بنویسید. مثلاً صدرا، فاز ۲ یا گلستان.", reply_markup=keyboard(("صدرا", "شیراز"), (ANY, MENU)))
+    await message.answer("نام شهر یا محله را بنویسید. مثلاً صدرا، فاز ۲ یا گلستان.", reply_markup=keyboard((GEO_SEARCH,), ("صدرا", "شیراز"), ("سراسر ایران", ANY, MENU)))
 
 
 @dp.message(SearchProperty.area, ~F.text.startswith("/"))
 async def find_area(message: Message, state: FSMContext):
     area = (message.text or "").strip()
+    data = await state.get_data()
+    if area == GEO_SEARCH or data.get("geo_stage"):
+        if area == GEO_CANCEL:
+            await state.update_data(geo_stage=None, geo_ids=None, geo_options={})
+            await message.answer("نام شهر یا محله را وارد کنید.", reply_markup=keyboard((GEO_SEARCH,), ("سراسر ایران", ANY, MENU)))
+            return
+        area = await geo_picker(message, state, area, data)
+        if area is None:
+            return
     if not 0 < len(area) <= 120:
         await message.answer("نام شهر یا محله را بنویسید.")
         return
-    await state.update_data(area=None if area == ANY else area)
+    await state.update_data(area=None if area in (ANY, "سراسر ایران") else area)
     await state.set_state(SearchProperty.budget)
     data = await state.get_data()
     if data["deal_type"] == "رهن و اجاره":
@@ -2026,7 +2368,8 @@ def web_property_actions(property_id):
     ]])
 
 
-def web_application(bot, secret):
+def web_application(bot, secret, *, geography=None):
+    geography = geography or SITE_GEOGRAPHY
     @web.middleware
     async def authenticate(request, handler):
         if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), b"Bearer " + secret.encode()):
@@ -2041,10 +2384,11 @@ def web_application(bot, secret):
         result = []
         for row in rows:
             area = row["area"].strip()
-            if area not in PUBLIC_NEIGHBORHOOD_AREAS and area not in REGIONS:
+            if not row["city_id"] and area not in PUBLIC_NEIGHBORHOOD_AREAS and area not in REGIONS:
                 area = next((region for region in REGIONS if area.startswith(region + "،")), "")
             result.append({
                 "id": row["id"], "area": area or "محدوده با هماهنگی دفتر",
+                **row_geography(row),
                 "deal": row["deal_type"] if row["deal_type"] in DEALS else "",
                 "kind": row["property_type"] if row["property_type"] in TYPES else "سایر",
                 "size": row["size_m2"], "price": row["price_toman"], "hasPhoto": bool(row["photo_file_id"]),
@@ -2068,7 +2412,7 @@ def web_application(bot, secret):
     # This route is private to the SLD server (the existing bearer middleware
     # applies). Never expose phone, Telegram user ID, or Telegram file ID.
     edit_columns = ("id", "owner_user_id", "deal_type", "property_type", "area",
-                    "size_m2", "price_toman", "details", "photo_file_id", "status")
+                    "size_m2", "price_toman", "details", "photo_file_id", "status", *GEOGRAPHY_COLUMNS)
 
     def listing_revision(row):
         return hmac.digest(secret.encode(), json.dumps(
@@ -2079,7 +2423,7 @@ def web_application(bot, secret):
         return {"id": row["id"], "deal": row["deal_type"], "kind": row["property_type"],
                 "area": row["area"], "size": row["size_m2"], "price": row["price_toman"],
                 "details": row["details"] or "", "hasPhoto": bool(row["photo_file_id"]),
-                "revision": listing_revision(row)}
+                "revision": listing_revision(row), **row_geography(row)}
 
     async def editable_row(db, listing_id):
         async with db.execute("SELECT " + ", ".join(edit_columns) +
@@ -2126,8 +2470,16 @@ def web_application(bot, secret):
             raise web.HTTPNotFound()
         if not hmac.compare_digest(listing_revision(current), revision):
             raise web.HTTPConflict()
-        if (area != current["area"] and area not in PUBLIC_NEIGHBORHOOD_AREAS
-                and area not in REGIONS):
+        ids = tuple(current[k] for k in GEOGRAPHY_COLUMNS)
+        if any(key in body for key in GEOGRAPHY_FIELDS):
+            try:
+                ids, area = structured_geography(body, await geography.get())
+            except RuntimeError as exc:
+                raise web.HTTPServiceUnavailable(text="Geography unavailable") from exc
+            except (TypeError, ValueError) as exc:
+                raise web.HTTPBadRequest(text="Invalid geography") from exc
+        elif (area != current["area"] and
+              (current["city_id"] or (area not in PUBLIC_NEIGHBORHOOD_AREAS and area not in REGIONS))):
             raise web.HTTPBadRequest()
         if current["property_type"] != "فروش یکجای ساختمان" and len(details.strip()) > 500:
             raise web.HTTPBadRequest()
@@ -2160,9 +2512,10 @@ def web_application(bot, secret):
                 raise web.HTTPNotFound()
             if not hmac.compare_digest(listing_revision(latest), revision):
                 raise web.HTTPConflict()
-            await db.execute("UPDATE properties SET area=?,size_m2=?,price_toman=?,details=?,photo_file_id=?"
+            await db.execute("UPDATE properties SET area=?,size_m2=?,price_toman=?,details=?,photo_file_id=?,"
+                             "province_id=?,city_id=?,district_id=?"
                              " WHERE id=? AND status='published'",
-                             (area, size, price, details.strip(), photo_id, listing_id))
+                             (area, size, price, details.strip(), photo_id, *ids, listing_id))
             await db.commit()
         return web.json_response({"id": listing_id}, headers={"Cache-Control": "no-store"})
 
@@ -2171,7 +2524,7 @@ def web_application(bot, secret):
             data = await request.json()
         except (ValueError, UnicodeError):
             raise web.HTTPBadRequest()
-        limits = {"mode": 4, "city": 24, "district": 40, "neighborhood": 80,
+        limits = {"mode": 4, "city": 80, "district": 80, "neighborhood": 80,
                   "kind": 20, "size": 10, "price": 16, "details": 500,
                   "phone": 24, "requestId": 36}
         if not isinstance(data, dict):
@@ -2186,14 +2539,25 @@ def web_application(bot, secret):
         ))
         mode = fields["mode"]
         if (mode not in {"buy", "sell"} or fields["kind"] not in TYPES
-                or fields["city"] not in {"شیراز", "صدرا فاز ۱", "صدرا فاز ۲"}
                 or not re.fullmatch(r"09[0-9]{9}", phone)
                 or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", fields["requestId"])
                 or any(not re.fullmatch(r"[1-9][0-9]*", fields[key]) for key in ("size", "price"))):
             raise web.HTTPBadRequest()
-        area = "، ".join(fields[key] for key in ("city", "district", "neighborhood") if fields[key])
+        if any(key in data for key in GEOGRAPHY_FIELDS):
+            try:
+                ids, area = structured_geography(data, await geography.get())
+            except RuntimeError as exc:
+                raise web.HTTPServiceUnavailable(text="Geography unavailable") from exc
+            except (TypeError, ValueError) as exc:
+                raise web.HTTPBadRequest(text="Invalid geography") from exc
+        else:
+            if fields["city"] not in REGIONS:
+                raise web.HTTPBadRequest()
+            # Preserve the old local-only transport and its previously stored area format.
+            ids = (None,) * len(GEOGRAPHY_FIELDS)
+            area = "، ".join(fields[key] for key in ("city", "district", "neighborhood") if fields[key])
         if mode == "sell":
-            return await submit_listing(data, fields, phone, area)
+            return await submit_listing(data, fields, phone, area, ids)
         label = "درخواست خرید"
         description = (
             f"سایت SLD | {label}\n{fields['kind']} | {area}\n"
@@ -2208,8 +2572,8 @@ def web_application(bot, secret):
             if existing:
                 return web.json_response({"id": existing[0]}, status=200)
             cur = await db.execute(
-                "INSERT INTO leads (user_id, username, request_text, phone, created_at) VALUES (0, ?, ?, ?, ?)",
-                (source_id, description, phone, datetime.now(TZ).isoformat(timespec="minutes")),
+                "INSERT INTO leads (user_id,username,request_text,phone,created_at,province_id,city_id,district_id) VALUES (0,?,?,?,?,?,?,?)",
+                (source_id, description, phone, datetime.now(TZ).isoformat(timespec="minutes"), *ids),
             )
             lead_id = cur.lastrowid
             await db.commit()
@@ -2217,7 +2581,7 @@ def web_application(bot, secret):
         logging.info("Website request %s saved in bot inbox", lead_id)
         return web.json_response({"id": lead_id}, status=201)
 
-    async def submit_listing(data, fields, phone, area):
+    async def submit_listing(data, fields, phone, area, ids):
         request_id = fields["requestId"]
         deal = data.get("deal", DEALS[0])
         encoded = data.get("photo", "")
@@ -2247,12 +2611,12 @@ def web_application(bot, secret):
             cur = await db.execute(
                 """INSERT INTO properties
                 (owner_user_id, deal_type, property_type, area, size_m2, price_toman, details,
-                 phone, status, created_at, photo_file_id, web_request_id)
-                VALUES (0, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+                 phone, status, created_at, photo_file_id, web_request_id, province_id,city_id,district_id)
+                VALUES (0, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(web_request_id) DO NOTHING""",
                 (deal, fields["kind"], area, int(fields["size"]), int(fields["price"]),
                  fields["details"].strip(), phone, datetime.now(TZ).isoformat(timespec="minutes"),
-                 photo_id, request_id),
+                 photo_id, request_id, *ids),
             )
             created = cur.rowcount > 0
             async with db.execute("SELECT id FROM properties WHERE web_request_id=?", (request_id,)) as cur:
@@ -2403,7 +2767,7 @@ async def main():
         if web_secret:
             runner = web.AppRunner(web_application(bot, web_secret), access_log=None)
             await runner.setup()
-            await web.TCPSite(runner, "0.0.0.0", 8080).start()
+            await web.TCPSite(runner, "127.0.0.1", 8080).start()
         await dp.start_polling(bot, handle_as_tasks=True)
     finally:
         if runner:
@@ -2414,3 +2778,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
