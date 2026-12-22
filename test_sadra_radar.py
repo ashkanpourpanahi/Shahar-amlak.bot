@@ -155,3 +155,60 @@ class RadarCases(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(cards), int(mode != "retrying"))
             self.assertIn(text, " ".join(messages))
             self.assertNotIn("private", " ".join(messages))
+
+    async def test_group_opt_in_public_links_and_restart(self):
+        with patch.dict("os.environ", {"SADRA_RADAR_GROUP_ENABLED": "0", "SADRA_RADAR_GROUP_ID": "-10012345"}):
+            self.assertIsNone(Radar(self.r.path, "10", self.folder).group_id)
+        self.r.group_id = -10012345
+        self.client.get_chat.return_value = SimpleNamespace(id=-10012345, type="supergroup")
+        await self.r.notify(self.client)  # no backlog
+        self.client.send_message.assert_not_awaited()
+        row = dict(self.base, token="12345679", seller="agent", signal="urgent",
+                   title="PRIVATE", phone="09170000000")
+        self.feed([row, self.base, row])
+        await self.r.notify(self.client)
+        self.client.send_message.assert_awaited_once()
+        data = self.client.send_message.await_args.kwargs
+        self.assertEqual(data["chat_id"], -10012345)
+        self.assertEqual(data["text"], LABEL+"\nhttps://www.sheypoor.com/v/12345679")
+        self.assertNotIn("reply_markup", data)
+        restored = Radar(self.r.path, "10", self.folder)
+        restored.group_id = -10012345
+        await restored.init()
+        await restored.notify(self.client)
+        self.client.send_message.assert_awaited_once()
+        self.feed([dict(row, token="12345680")], age=601)
+        await restored.notify(self.client)
+        self.client.send_message.assert_awaited_once()
+
+    async def test_group_uncertain_delivery_no_replay_and_private_independence(self):
+        self.r.group_id = -10012345
+        self.client.get_chat.return_value = SimpleNamespace(id=-10012345, type="group")
+        await self.r.notify(self.client)
+        await self.r.show(message(10), 10, "on")
+        self.feed([dict(self.base, token="12345679")])
+        self.client.send_message.side_effect = [TimeoutError(), None]
+        await self.r.notify(self.client)
+        await self.r.notify(self.client)
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.client.send_message.await_args_list[0].kwargs["chat_id"], -10012345)
+        self.assertEqual(self.client.send_message.await_args_list[1].kwargs["chat_id"], 10)
+
+    async def test_group_retry_after_and_group_type_check(self):
+        self.r.group_id = -10012345
+        self.client.get_chat.return_value = SimpleNamespace(id=-10012345, type="supergroup")
+        await self.r.notify(self.client)
+        self.feed([dict(self.base, token="12345679")])
+        exc = TelegramRetryAfter(method=SendMessage(chat_id=-10012345,text="x"), message="retry", retry_after=10)
+        self.client.send_message.side_effect = [exc, None]
+        await self.r.notify(self.client)
+        await self.r.notify(self.client)
+        self.assertEqual(self.client.send_message.await_count, 1)
+        self.r.group_retry_after = 0
+        await self.r.notify(self.client)
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.client.get_chat.return_value = SimpleNamespace(id=-10012345, type="channel")
+        self.feed([dict(self.base, token="12345680")])
+        await self.r.notify(self.client)
+        self.assertIsNone(self.r.group_id)
+        self.assertEqual(self.client.send_message.await_count, 2)
