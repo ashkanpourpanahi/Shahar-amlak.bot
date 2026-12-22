@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -151,6 +152,10 @@ class Radar:
         self.members = set()
         self.lock = asyncio.Lock()
         self.retry_after = 0
+        self.group_retry_after = 0
+        target = os.getenv('SADRA_RADAR_GROUP_ID', '')
+        self.group_id = (int(target) if os.getenv('SADRA_RADAR_GROUP_ENABLED') == '1'
+                         and re.fullmatch(r'-[1-9][0-9]{0,15}', target) else None)
 
     def allowed(self, uid):
         return self.directory is not None and (str(uid) == self.owner or uid in self.members)
@@ -164,6 +169,10 @@ class Radar:
               CREATE TABLE IF NOT EXISTS sr_sent(uid INTEGER, digest TEXT, sent INTEGER,
                 PRIMARY KEY(uid,digest));
               CREATE INDEX IF NOT EXISTS sr_age ON sr_sent(sent);
+              CREATE TABLE IF NOT EXISTS sr_group_seed(chat INTEGER, source TEXT,
+                PRIMARY KEY(chat,source));
+              CREATE TABLE IF NOT EXISTS sr_group_sent(chat INTEGER, digest TEXT,
+                PRIMARY KEY(chat,digest));
             """)
             await db.execute("INSERT OR IGNORE INTO sr_users(uid) VALUES(?)", (int(self.owner),))
             await db.commit()
@@ -234,11 +243,62 @@ class Radar:
         await db.executemany("INSERT OR IGNORE INTO sr_sent VALUES(?,?,?)",
                              [(uid, self.digest(r), now) for r in rows])
 
+    async def notify_group(self, bot, rows, now):
+        """Opt-in group sharing: one batch of public source links, no private fields."""
+        if self.group_id is None or self.group_retry_after > now or not rows:
+            return
+        chat = self.group_id
+        async with aiosqlite.connect(self.path) as db:
+            seeded = {r[0] for r in await db.execute_fetchall(
+                "SELECT source FROM sr_group_seed WHERE chat=?", (chat,))}
+            # Baseline the first healthy nonempty feed per source; never replay a backlog.
+            for source in {row["key"].split(":", 1)[0] for row in rows} - seeded:
+                await db.executemany("INSERT OR IGNORE INTO sr_group_sent VALUES(?,?)",
+                    [(chat, self.digest(r)) for r in rows if r["key"].split(":", 1)[0] == source])
+                await db.execute("INSERT OR IGNORE INTO sr_group_seed VALUES(?,?)", (chat, source))
+            await db.commit()
+            known = {r[0] for r in await db.execute_fetchall(
+                "SELECT digest FROM sr_group_sent WHERE chat=?", (chat,))}
+            batch = [r for r in rows if self.digest(r) not in known][:PAGE]
+            if not batch:
+                return
+            try:
+                target = await asyncio.wait_for(bot.get_chat(chat), timeout=10)
+                if target.id != chat or target.type not in ("group", "supergroup"):
+                    logging.warning("Radar group destination invalid; delivery disabled")
+                    self.group_id = None
+                    return
+            except (TelegramAPIError, TimeoutError, OSError):
+                self.group_retry_after = now + 60
+                return
+            # Reserve before network send: an uncertain Telegram outcome must not duplicate
+            # the same public links. A definitive flood-limit response can be retried.
+            claims = [(chat, self.digest(r)) for r in batch]
+            await db.executemany("INSERT OR IGNORE INTO sr_group_sent VALUES(?,?)", claims)
+            await db.commit()
+            try:
+                await asyncio.wait_for(bot.send_message(chat_id=chat,
+                    text=LABEL + "\n" + "\n".join(r["url"] for r in batch),
+                    disable_web_page_preview=True), timeout=15)
+            except TelegramRetryAfter as exc:
+                await db.executemany("DELETE FROM sr_group_sent WHERE chat=? AND digest=?", claims)
+                await db.commit()
+                self.group_retry_after = now + exc.retry_after
+            except TelegramForbiddenError:
+                self.group_id = None
+                logging.warning("Radar group delivery forbidden; disabled until restart")
+            except (TelegramAPIError, TimeoutError, OSError) as exc:
+                logging.warning("Radar group delivery uncertain; no replay: %s", type(exc).__name__)
+
     async def notify(self, bot):
         now = int(time.time())
         if not self.directory or self.retry_after > now:
             return
         rows, _ = await asyncio.to_thread(read_feed, self.directory, now)
+        try:
+            await self.notify_group(bot, rows, now)
+        except Exception as exc:
+            logging.warning('Radar group deferred: %s', type(exc).__name__)
         async with aiosqlite.connect(self.path) as db:
             await db.execute("DELETE FROM sr_sent WHERE sent<?", (now - 7 * 86400,))
             await db.commit()

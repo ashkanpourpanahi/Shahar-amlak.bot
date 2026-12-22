@@ -23,3 +23,16 @@ rent, toman. The bot constructs URLs only from validated IDs. Do not mount any p
 Snapshot freshness is ten minutes and individual rows expire after thirty minutes.
 The bot stores subscriptions and seven days of per-user delivery hashes in separate SQLite tables.
 Use a single polling instance. Run python -m unittest -v before deployment.
+
+## Optional group pilot (off by default)
+The private advisor menu and notifications are unchanged. Only set both SADRA_RADAR_GROUP_ENABLED=1
+and SADRA_RADAR_GROUP_ID to the approved numeric negative group ID after an operator confirms the
+destination and private feed freshness. A group/supergroup identity is checked before sending.
+No group members, titles, pricing, phone numbers, private records, or callback controls are included:
+messages contain the fixed radar label and validated source links only. The first nonempty healthy
+feed per provider is baselined without sending; new eligible links are deduplicated durably.
+Ambiguous network outcomes are not replayed; a definite Telegram flood limit can be retried.
+Only one polling instance is supported. Disable by removing the flag and restarting via the approved
+host process. This branch is not a complete HostIran deployment: preserve the deployed nationwide
+bot.py and apply only the reviewed radar module after confirming its exact original hash.
+Live freshness, authorized test-group delivery and one private advisor delivery remain required.
